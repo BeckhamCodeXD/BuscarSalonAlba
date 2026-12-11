@@ -11,7 +11,8 @@ DB_CONFIG = {
     "user": os.environ.get("MYSQL_USER", "root"),
     "password": os.environ.get("MYSQL_PASSWORD", "tu_nueva_clave"),
     "database": os.environ.get("MYSQL_DATABASE", "AlbaDbAulas"),
-    "charset": "utf8mb4"
+    "charset": "utf8mb4",
+    "ssl_disabled": False
 }
 
 def get_db_connection():
