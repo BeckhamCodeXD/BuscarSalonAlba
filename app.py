@@ -1,161 +1,116 @@
-import pyodbc
+import os
+import mysql.connector
 from flask import Flask, jsonify, render_template, request
 
 app = Flask(__name__)
 
+# Configuración de conexión a MySQL (ajusta password si tu usuario root tiene clave)
+DB_CONFIG = {
+    "host": os.environ.get("MYSQL_HOST", "localhost"),
+    "port": int(os.environ.get("MYSQL_PORT", 3306)),
+    "user": os.environ.get("MYSQL_USER", "root"),
+    "password": os.environ.get("MYSQL_PASSWORD", "tu_nueva_clave"),
+    "database": os.environ.get("MYSQL_DATABASE", "AlbaDbAulas"),
+    "charset": "utf8mb4"
+}
 
 def get_db_connection():
-    """
-    Establece y retorna una conexión a la base de datos SQL Server AlbaDbAulas.
-    Selecciona automáticamente ODBC Driver 17 o 18 según disponibilidad en el sistema.
-    """
-    available_drivers = pyodbc.drivers()
-    if "ODBC Driver 17 for SQL Server" in available_drivers:
-        driver = "{ODBC Driver 17 for SQL Server}"
-    elif "ODBC Driver 18 for SQL Server" in available_drivers:
-        driver = "{ODBC Driver 18 for SQL Server}"
-    else:
-        # Fallback predeterminado si no se detecta en la lista
-        driver = "{ODBC Driver 17 for SQL Server}"
-
-    # --- Autenticación de Windows (Trusted_Connection) ---
-    conn_str = (
-        f"DRIVER={driver};"
-        "SERVER=localhost;"
-        "DATABASE=AlbaDbAulas;"
-        "Trusted_Connection=yes;"
-        "TrustServerCertificate=yes;"
-    )
-
-    # --- Alternativa con usuario y contraseña (SQL Server Authentication) ---
-    # conn_str = (
-    #     f"DRIVER={driver};"
-    #     "SERVER=localhost;"
-    #     "DATABASE=AlbaDbAulas;"
-    #     "UID=sa;"
-    #     "PWD=tu_clave;"
-    #     "TrustServerCertificate=yes;"
-    # )
-
-    return pyodbc.connect(conn_str, timeout=5)
-
+    return mysql.connector.connect(**DB_CONFIG)
 
 @app.route("/")
 def index():
-    """Renderiza la interfaz principal del buscador."""
     return render_template("index.html")
-
 
 @app.route("/api/buscar", methods=["GET"])
 def buscar():
-    """
-    Busca alumnos en la tabla AlumnosAulas:
-    - Búsqueda exacta por DNI o CodigoBiometrico si el parámetro es numérico.
-    - Búsqueda parcial (LIKE) por ApellidosNombres si el parámetro no es numérico.
-    Devuelve JSON con:
-        encontrado: bool
-        datos: list
-        mensaje: str
-    """
-    query_param = request.args.get("q", "").strip()
+    q = request.args.get("q", "").strip()
+    if not q:
+        return jsonify({
+            "encontrado": False,
+            "datos": [],
+            "mensaje": "Ingrese un DNI, código biométrico o apellidos."
+        })
 
-    if not query_param:
-        return (
-            jsonify(
-                {
-                    "encontrado": False,
-                    "datos": [],
-                    "mensaje": "Por favor, ingrese un DNI, Código Biométrico o Apellidos y Nombres.",
-                }
-            ),
-            400,
-        )
-
-    conn = None
     try:
         conn = get_db_connection()
-        cursor = conn.cursor()
+        cursor = conn.cursor(dictionary=True)
 
-        # Determinar el tipo de búsqueda según si el valor ingresado es numérico
-        if query_param.isdigit():
-            # Coincidencia exacta por DNI o Código Biométrico
+        if q.isdigit():
+            # Búsqueda exacta por DNI o Código Biométrico en las 3 sedes
             sql = """
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, Sede
-                FROM AlumnosAulas
-                WHERE DNI = ? OR CodigoBiometrico = ?
+                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Norte' AS Sede
+                FROM AlumnosSedeNorte
+                WHERE DNI = %s OR CodigoBiometrico = %s
+
+                UNION ALL
+
+                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'San Juan' AS Sede
+                FROM AlumnosSedeSanJuan
+                WHERE DNI = %s OR CodigoBiometrico = %s
+
+                UNION ALL
+
+                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Santa Elena' AS Sede
+                FROM AlumnosSedeSantaElena
+                WHERE DNI = %s OR CodigoBiometrico = %s
             """
-            cursor.execute(sql, (query_param, query_param))
+            params = (q, q, q, q, q, q)
         else:
-            # Búsqueda parcial por Apellidos y Nombres
+            # Búsqueda parcial por Apellidos y Nombres en las 3 sedes
+            like_q = f"%{q}%"
             sql = """
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, Sede
-                FROM AlumnosAulas
-                WHERE ApellidosNombres LIKE ?
+                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Norte' AS Sede
+                FROM AlumnosSedeNorte
+                WHERE ApellidosNombres LIKE %s
+
+                UNION ALL
+
+                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'San Juan' AS Sede
+                FROM AlumnosSedeSanJuan
+                WHERE ApellidosNombres LIKE %s
+
+                UNION ALL
+
+                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Santa Elena' AS Sede
+                FROM AlumnosSedeSantaElena
+                WHERE ApellidosNombres LIKE %s
+
+                ORDER BY ApellidosNombres
+                LIMIT 15
             """
-            cursor.execute(sql, (f"%{query_param}%",))
+            params = (like_q, like_q, like_q)
 
-        rows = cursor.fetchall()
-
-        datos = []
-        for row in rows:
-            datos.append(
-                {
-                    "CodigoBiometrico": str(row.CodigoBiometrico or "").strip(),
-                    "DNI": str(row.DNI or "").strip(),
-                    "ApellidosNombres": str(row.ApellidosNombres or "").strip(),
-                    "Salon": str(row.Salon or "").strip(),
-                    "Sede": str(row.Sede or "").strip(),
-                }
-            )
+        cursor.execute(sql, params)
+        filas = cursor.fetchall()
 
         cursor.close()
+        conn.close()
 
-        if datos:
-            return jsonify(
-                {
-                    "encontrado": True,
-                    "datos": datos,
-                    "mensaje": f"Se encontraron {len(datos)} coincidencia(s).",
-                }
-            )
-        else:
-            return jsonify(
-                {
-                    "encontrado": False,
-                    "datos": [],
-                    "mensaje": f'No se encontró ningún alumno con el criterio "{query_param}".',
-                }
-            )
+        if not filas:
+            return jsonify({
+                "encontrado": False,
+                "datos": [],
+                "mensaje": f"No se encontraron resultados para '{q}'."
+            })
 
-    except pyodbc.Error as odbc_err:
-        return (
-            jsonify(
-                {
-                    "encontrado": False,
-                    "datos": [],
-                    "mensaje": f"Error de conexión con la base de datos SQL Server: {str(odbc_err)}",
-                }
-            ),
-            500,
-        )
-    except Exception as ex:
-        return (
-            jsonify(
-                {
-                    "encontrado": False,
-                    "datos": [],
-                    "mensaje": f"Error interno en el servidor: {str(ex)}",
-                }
-            ),
-            500,
-        )
-    finally:
-        if conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        return jsonify({
+            "encontrado": True,
+            "datos": filas,
+            "mensaje": "OK"
+        })
 
+    except mysql.connector.Error as err:
+        return jsonify({
+            "encontrado": False,
+            "datos": [],
+            "mensaje": f"Error de MySQL: {err.msg}"
+        }), 500
+    except Exception as e:
+        return jsonify({
+            "encontrado": False,
+            "datos": [],
+            "mensaje": f"Error inesperado: {str(e)}"
+        }), 500
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
