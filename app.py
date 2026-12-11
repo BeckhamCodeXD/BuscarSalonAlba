@@ -28,57 +28,39 @@ def buscar():
         return jsonify({
             "encontrado": False,
             "datos": [],
-            "mensaje": "Ingrese un DNI, código biométrico o apellidos."
+            "mensaje": "Ingrese su número de DNI."
+        })
+
+    if not q.isdigit() or len(q) != 8:
+        return jsonify({
+            "encontrado": False,
+            "datos": [],
+            "mensaje": "Ingrese un número de DNI válido de 8 dígitos."
         })
 
     try:
         conn = get_db_connection()
         cursor = conn.cursor(dictionary=True)
 
-        if q.isdigit():
-            # Búsqueda exacta por DNI o Código Biométrico en las 3 sedes
-            sql = """
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Norte' AS Sede
-                FROM AlumnosSedeNorte
-                WHERE DNI = %s OR CodigoBiometrico = %s
+        # Búsqueda exacta únicamente por DNI en las 3 sedes
+        sql = """
+            SELECT DNI, ApellidosNombres, Salon, 'Norte' AS Sede
+            FROM AlumnosSedeNorte
+            WHERE DNI = %s
 
-                UNION ALL
+            UNION ALL
 
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'San Juan' AS Sede
-                FROM AlumnosSedeSanJuan
-                WHERE DNI = %s OR CodigoBiometrico = %s
+            SELECT DNI, ApellidosNombres, Salon, 'San Juan' AS Sede
+            FROM AlumnosSedeSanJuan
+            WHERE DNI = %s
 
-                UNION ALL
+            UNION ALL
 
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Santa Elena' AS Sede
-                FROM AlumnosSedeSantaElena
-                WHERE DNI = %s OR CodigoBiometrico = %s
-            """
-            params = (q, q, q, q, q, q)
-        else:
-            # Búsqueda parcial por Apellidos y Nombres en las 3 sedes
-            like_q = f"%{q}%"
-            sql = """
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Norte' AS Sede
-                FROM AlumnosSedeNorte
-                WHERE ApellidosNombres LIKE %s
-
-                UNION ALL
-
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'San Juan' AS Sede
-                FROM AlumnosSedeSanJuan
-                WHERE ApellidosNombres LIKE %s
-
-                UNION ALL
-
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Santa Elena' AS Sede
-                FROM AlumnosSedeSantaElena
-                WHERE ApellidosNombres LIKE %s
-
-                ORDER BY ApellidosNombres
-                LIMIT 15
-            """
-            params = (like_q, like_q, like_q)
+            SELECT DNI, ApellidosNombres, Salon, 'Santa Elena' AS Sede
+            FROM AlumnosSedeSantaElena
+            WHERE DNI = %s
+        """
+        params = (q, q, q)
 
         cursor.execute(sql, params)
         filas = cursor.fetchall()
@@ -90,7 +72,7 @@ def buscar():
             return jsonify({
                 "encontrado": False,
                 "datos": [],
-                "mensaje": f"No se encontraron resultados para '{q}'."
+                "mensaje": f"No se encontró ningún estudiante registrado con el DNI '{q}'."
             })
 
         return jsonify({

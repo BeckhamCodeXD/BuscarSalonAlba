@@ -31,7 +31,7 @@
             <div class="card-body">
                 <label for="inputQuery" class="search-label">
                     <span>Buscar Estudiante</span>
-                    <span class="search-hint-tag">DNI, Cód. Biométrico o Apellidos</span>
+                    <span class="search-hint-tag">Número de DNI (8 dígitos)</span>
                 </label>
 
                 <form id="formBusqueda" class="search-form" autocomplete="off">
@@ -44,7 +44,10 @@
                             type="text"
                             id="inputQuery"
                             class="search-input"
-                            placeholder="Ej. 61144235, 101 o Quispe..."
+                            inputmode="numeric"
+                            maxlength="8"
+                            pattern="[0-9]{8}"
+                            placeholder="Ingresa tu N° de DNI (Ej. 61144235)"
                             autofocus
                             required
                         >

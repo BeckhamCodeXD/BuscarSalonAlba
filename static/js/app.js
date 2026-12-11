@@ -8,9 +8,13 @@ document.addEventListener("DOMContentLoaded", () => {
     let resultadosActuales = [];
     let filtroSedeActivo = "TODAS";
 
-    // Mostrar/ocultar botón de limpiar texto
+    // Permitir únicamente dígitos (máximo 8) y mostrar/ocultar botón de limpiar
     const actualizarBotonLimpiar = () => {
-        if (input.value.trim().length > 0) {
+        const soloDigitos = input.value.replace(/\D/g, "").slice(0, 8);
+        if (input.value !== soloDigitos) {
+            input.value = soloDigitos;
+        }
+        if (input.value.length > 0) {
             btnClear.classList.add("visible");
         } else {
             btnClear.classList.remove("visible");
@@ -73,7 +77,6 @@ document.addEventListener("DOMContentLoaded", () => {
         const tarjetasHTML = filtrados.map((a, idx) => {
             const nombre = escapeHTML(a.ApellidosNombres ?? a.apellidos_nombres ?? a.nombre ?? "Sin nombre");
             const dni = escapeHTML(a.DNI ?? a.dni ?? "-");
-            const bio = escapeHTML(a.CodigoBiometrico ?? a.codigo_biometrico ?? "-");
             const salon = escapeHTML(a.Salon ?? a.salon ?? "-");
             const sede = escapeHTML(a.Sede ?? a.sede ?? "-");
 
@@ -91,8 +94,6 @@ document.addEventListener("DOMContentLoaded", () => {
                             <h2 class="student-name">${nombre}</h2>
                             <div class="student-meta">
                                 <span class="meta-chip">DNI: <strong>${dni}</strong></span>
-                                <span class="meta-chip">&bull;</span>
-                                <span class="meta-chip">Cód. Biométrico: <strong>${bio}</strong></span>
                             </div>
                         </div>
                     </div>
@@ -127,8 +128,22 @@ document.addEventListener("DOMContentLoaded", () => {
 
     form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        const q = input.value.trim();
-        if (!q) return;
+        const q = input.value.replace(/\D/g, "").trim();
+        if (q.length !== 8) {
+            contenedor.classList.remove("hidden");
+            contenedor.innerHTML = `
+                <div class="alert-box alert-warning">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="10"></circle>
+                        <line x1="12" y1="8" x2="12" y2="12"></line>
+                        <line x1="12" y1="16" x2="12.01" y2="16"></line>
+                    </svg>
+                    <span>Por favor, ingresa un número de DNI válido de 8 dígitos.</span>
+                </div>
+            `;
+            input.focus();
+            return;
+        }
 
         filtroSedeActivo = "TODAS";
         btnBuscar.disabled = true;
