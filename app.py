@@ -1,495 +1,509 @@
 import io
 import os
 from functools import wraps
-import mysql.connector
-from mysql.connector import pooling
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from flask import Flask, jsonify, render_template, request, session, send_file
 import openpyxl
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "alba-peru-secret-key-2026-secure")
 
-# Configuración de conexión a MySQL con Pool para soportar picos de 3000+ consultas
-DB_CONFIG = {
-    "host": os.environ.get("MYSQL_HOST", "localhost"),
-    "port": int(os.environ.get("MYSQL_PORT", 3306)),
-    "user": os.environ.get("MYSQL_USER", "root"),
-    "password": os.environ.get("MYSQL_PASSWORD", "tu_nueva_clave"),
-    "database": os.environ.get("MYSQL_DATABASE", "AlbaDbAulas"),
-    "charset": "utf8mb4",
-    "ssl_disabled": False
-}
+# ==============================================================================
+# 1. CONFIGURACIÓN DE BASE DE DATOS POSTGRESQL (Aiven Cloud / Local pgAdmin 4)
+# ==============================================================================
+# En Render configura la variable de entorno DATABASE_URL con la Service URI de Aiven
+# En local, configura PG_PASSWORD en tu entorno o reemplaza "TU_CONTRASEÑA_POSTGRES"
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    pg_host = os.environ.get("PG_HOST", "localhost")
+    pg_port = os.environ.get("PG_PORT", "5432")
+    pg_user = os.environ.get("PG_USER", "postgres")
+    pg_pass = os.environ.get("PG_PASSWORD", "TU_CONTRASEÑA_POSTGRES")
+    pg_db = os.environ.get("PG_DATABASE", "albadbaulas")
+    DATABASE_URL = f"postgresql://{pg_user}:{pg_pass}@{pg_host}:{pg_port}/{pg_db}"
 
-db_pool = None
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+db_pool = ConnectionPool(
+    conninfo=DATABASE_URL,
+    min_size=1,
+    max_size=5,
+    open=False,
+    kwargs={"row_factory": dict_row}
+)
+
 
 def get_db_connection():
-    global db_pool
-    try:
-        if db_pool is None:
-            db_pool = pooling.MySQLConnectionPool(
-                pool_name="alba_pool",
-                pool_size=5,
-                pool_reset_session=True,
-                **DB_CONFIG
-            )
-        return db_pool.get_connection()
-    except Exception:
-        return mysql.connector.connect(**DB_CONFIG)
+    if db_pool.closed:
+        db_pool.open()
+    return db_pool.connection()
 
-# Cuentas de Administrador y asignación estricta de tabla/sede
-ADMIN_ACCOUNTS = {
-    "AdminNorte": {
-        "password": os.environ.get("ADMIN_NORTE_PASS", "AlbaNorte1"),
-        "sede": "Sede Norte",
+
+# ==============================================================================
+# 2. CONFIGURACIÓN DE SEDES Y CREDENCIALES DE ADMINISTRADORES
+# ==============================================================================
+SEDES_CONFIG = {
+    "norte": {
+        "nombre": "Sede Norte",
         "tabla": "alumnossedenorte"
     },
-    "AdminSanJuan": {
-        "password": os.environ.get("ADMIN_SANJUAN_PASS", "AlbaSanJuan1"),
-        "sede": "Sede San Juan",
+    "sanjuan": {
+        "nombre": "Sede San Juan",
         "tabla": "alumnossedesanjuan"
     },
-    "AdminSantaElena": {
-        "password": os.environ.get("ADMIN_SANTAELENA_PASS", "AlbaSantaElena1"),
-        "sede": "Sede Santa Elena",
+    "santaelena": {
+        "nombre": "Sede Santa Elena",
         "tabla": "alumnossedesantaelena"
     }
 }
 
-ALLOWED_TABLES = {"alumnossedenorte", "alumnossedesanjuan", "alumnossedesantaelena"}
+ADMIN_USERS = {
+    "AdminNorte": {
+        "password": os.environ.get("ADMIN_NORTE_PASS", "NorteAlba2026!"),
+        "sede": "norte"
+    },
+    "AdminSanJuan": {
+        "password": os.environ.get("ADMIN_SANJUAN_PASS", "SanJuanAlba2026!"),
+        "sede": "sanjuan"
+    },
+    "AdminSantaElena": {
+        "password": os.environ.get("ADMIN_SANTAELENA_PASS", "SantaElenaAlba2026!"),
+        "sede": "santaelena"
+    }
+}
 
-def admin_required(f):
+
+def login_required(f):
     @wraps(f)
-    def decorated(*args, **kwargs):
-        admin_user = session.get("admin_user")
-        if not admin_user or admin_user not in ADMIN_ACCOUNTS:
-            return jsonify({"ok": False, "mensaje": "No autorizado. Inicie sesión como administrador."}), 401
+    def decorated_function(*args, **kwargs):
+        if "admin_user" not in session or "admin_sede" not in session:
+            return jsonify({"ok": False, "mensaje": "No autorizado. Inicie sesión nuevamente."}), 401
         return f(*args, **kwargs)
-    return decorated
+    return decorated_function
 
-def get_current_admin_table():
-    admin_user = session.get("admin_user")
-    info = ADMIN_ACCOUNTS.get(admin_user)
-    if not info or info["tabla"] not in ALLOWED_TABLES:
-        raise ValueError("Tabla de administrador no válida.")
-    return info["tabla"], info["sede"]
 
+# ==============================================================================
+# 3. RUTAS DE VISTAS HTML
+# ==============================================================================
 @app.route("/")
 def index():
     return render_template("index.html")
 
-# =========================================================================
-# ENDPOINT PÚBLICO: BÚSQUEDA EXCLUSIVA POR DNI (MUESTRA CÓDIGO BIOMÉTRICO)
-# =========================================================================
-@app.route("/api/buscar", methods=["GET"])
-def buscar():
-    q = request.args.get("q", "").strip()
-    if not q:
-        return jsonify({
-            "encontrado": False,
-            "datos": [],
-            "mensaje": "Ingrese su número de DNI."
-        })
 
-    if not q.isdigit() or len(q) != 8:
+# ==============================================================================
+# 4. API PÚBLICA: BUSCADOR DE SALÓN POR DNI
+# ==============================================================================
+@app.route("/api/buscar", methods=["GET"])
+def buscar_alumno():
+    dni = request.args.get("q", "").strip()
+
+    if not dni or not dni.isdigit() or len(dni) != 8:
         return jsonify({
             "encontrado": False,
             "datos": [],
-            "mensaje": "Ingrese un número de DNI válido de 8 dígitos."
-        })
+            "mensaje": "Ingrese un número de DNI válido (8 dígitos)."
+        }), 400
 
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor(dictionary=True)
+        resultados = []
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                for clave_sede, info in SEDES_CONFIG.items():
+                    tabla = info["tabla"]
+                    nombre_sede = info["nombre"]
+                    query = f"""
+                        SELECT id AS "Id",
+                               codigobiometrico AS "CodigoBiometrico",
+                               dni AS "DNI",
+                               apellidosnombres AS "ApellidosNombres",
+                               salon AS "Salon"
+                        FROM {tabla}
+                        WHERE dni = %s
+                    """
+                    cur.execute(query, (dni,))
+                    filas = cur.fetchall()
+                    for alumno in filas:
+                        alumno["Sede"] = nombre_sede
+                        resultados.append(alumno)
 
-        sql = """
-            SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Norte' AS Sede
-            FROM alumnossedenorte
-            WHERE DNI = %s
-
-            UNION ALL
-
-            SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'San Juan' AS Sede
-            FROM alumnossedesanjuan
-            WHERE DNI = %s
-
-            UNION ALL
-
-            SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon, 'Santa Elena' AS Sede
-            FROM alumnossedesantaelena
-            WHERE DNI = %s
-        """
-        cursor.execute(sql, (q, q, q))
-        filas = cursor.fetchall()
-
-        cursor.close()
-        conn.close()
-
-        if not filas:
+        if resultados:
             return jsonify({
-                "encontrado": False,
-                "datos": [],
-                "mensaje": f"No se encontró ningún estudiante registrado con el DNI '{q}'."
+                "encontrado": True,
+                "datos": resultados
             })
 
         return jsonify({
-            "encontrado": True,
-            "datos": filas,
-            "mensaje": "OK"
-        })
-
-    except mysql.connector.Error as err:
-        return jsonify({
             "encontrado": False,
             "datos": [],
-            "mensaje": f"Error de MySQL: {err.msg}"
-        }), 500
+            "mensaje": "No se encontró ningún alumno registrado con ese DNI."
+        })
+
     except Exception as e:
+        print(f"[ERROR /api/buscar]: {e}")
         return jsonify({
             "encontrado": False,
             "datos": [],
-            "mensaje": f"Error inesperado: {str(e)}"
+            "mensaje": f"Error de conexión con la base de datos: {str(e)}"
         }), 500
 
-# =========================================================================
-# ENDPOINTS DE AUTENTICACIÓN ADMINISTRADOR
-# =========================================================================
-@app.route("/api/admin/login", methods=["POST"])
-def admin_login():
-    data = request.get_json(silent=True) or {}
-    usuario = str(data.get("usuario", "")).strip()
-    clave = str(data.get("clave", "")).strip()
 
-    cuenta = ADMIN_ACCOUNTS.get(usuario)
-    if cuenta and cuenta["password"] == clave:
-        session["admin_user"] = usuario
-        return jsonify({
-            "ok": True,
-            "usuario": usuario,
-            "sede": cuenta["sede"],
-            "tabla": cuenta["tabla"],
-            "mensaje": f"Bienvenido, {usuario} ({cuenta['sede']})"
-        })
-
-    return jsonify({
-        "ok": False,
-        "mensaje": "Usuario o contraseña de administrador incorrectos."
-    }), 401
-
-@app.route("/api/admin/logout", methods=["POST"])
-def admin_logout():
-    session.pop("admin_user", None)
-    return jsonify({"ok": True, "mensaje": "Sesión cerrada correctamente."})
-
+# ==============================================================================
+# 5. API DE AUTENTICACIÓN ADMINISTRATIVA
+# ==============================================================================
 @app.route("/api/admin/status", methods=["GET"])
+@app.route("/api/admin/session", methods=["GET"])
 def admin_status():
-    admin_user = session.get("admin_user")
-    if admin_user and admin_user in ADMIN_ACCOUNTS:
-        cuenta = ADMIN_ACCOUNTS[admin_user]
+    if "admin_user" in session and "admin_sede" in session:
+        clave_sede = session["admin_sede"]
+        info_sede = SEDES_CONFIG[clave_sede]
         return jsonify({
             "autenticado": True,
-            "usuario": admin_user,
-            "sede": cuenta["sede"],
-            "tabla": cuenta["tabla"]
+            "usuario": session["admin_user"],
+            "sede_key": clave_sede,
+            "sede": info_sede["nombre"],
+            "tabla": info_sede["tabla"]
         })
     return jsonify({"autenticado": False})
 
-# =========================================================================
-# CRUD ADMINISTRADOR (AISLADO POR SEDE/TABLA DE LA CUENTA LOGUEADA)
-# =========================================================================
+
+@app.route("/api/admin/login", methods=["POST"])
+def admin_login():
+    data = request.get_json(silent=True) or {}
+    usuario = data.get("usuario", "").strip()
+    password = (data.get("clave") or data.get("password") or "").strip()
+
+    user_info = ADMIN_USERS.get(usuario)
+    if not user_info or user_info["password"] != password:
+        return jsonify({
+            "ok": False,
+            "mensaje": "Usuario o contraseña incorrectos."
+        }), 401
+
+    clave_sede = user_info["sede"]
+    info_sede = SEDES_CONFIG[clave_sede]
+    session["admin_user"] = usuario
+    session["admin_sede"] = clave_sede
+
+    return jsonify({
+        "ok": True,
+        "usuario": usuario,
+        "sede_key": clave_sede,
+        "sede": info_sede["nombre"],
+        "tabla": info_sede["tabla"]
+    })
+
+
+@app.route("/api/admin/logout", methods=["POST"])
+def admin_logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
+# ==============================================================================
+# 6. API CRUD MULTI-SEDE (AISLADO POR SESIÓN)
+# ==============================================================================
 @app.route("/api/admin/alumnos", methods=["GET"])
-@admin_required
-def admin_listar_alumnos():
-    tabla, sede = get_current_admin_table()
-    filtro = request.args.get("filtro", "").strip()
+@login_required
+def listar_alumnos():
+    clave_sede = session["admin_sede"]
+    tabla = SEDES_CONFIG[clave_sede]["tabla"]
+    busqueda = (request.args.get("filtro") or request.args.get("q") or "").strip()
 
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor(dictionary=True)
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                if busqueda:
+                    like_param = f"%{busqueda}%"
+                    query = f"""
+                        SELECT id AS "Id",
+                               codigobiometrico AS "CodigoBiometrico",
+                               dni AS "DNI",
+                               apellidosnombres AS "ApellidosNombres",
+                               salon AS "Salon"
+                        FROM {tabla}
+                        WHERE dni ILIKE %s
+                           OR apellidosnombres ILIKE %s
+                           OR salon ILIKE %s
+                           OR codigobiometrico ILIKE %s
+                        ORDER BY apellidosnombres ASC
+                    """
+                    cur.execute(query, (like_param, like_param, like_param, like_param))
+                else:
+                    query = f"""
+                        SELECT id AS "Id",
+                               codigobiometrico AS "CodigoBiometrico",
+                               dni AS "DNI",
+                               apellidosnombres AS "ApellidosNombres",
+                               salon AS "Salon"
+                        FROM {tabla}
+                        ORDER BY apellidosnombres ASC
+                    """
+                    cur.execute(query)
 
-        if filtro:
-            like = f"%{filtro}%"
-            sql = f"""
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon
-                FROM {tabla}
-                WHERE DNI LIKE %s OR CodigoBiometrico LIKE %s OR ApellidosNombres LIKE %s OR Salon LIKE %s
-                ORDER BY ApellidosNombres ASC
-            """
-            cursor.execute(sql, (like, like, like, like))
-        else:
-            sql = f"""
-                SELECT CodigoBiometrico, DNI, ApellidosNombres, Salon
-                FROM {tabla}
-                ORDER BY ApellidosNombres ASC
-            """
-            cursor.execute(sql)
+                alumnos = cur.fetchall()
+                return jsonify({
+                    "ok": True,
+                    "datos": alumnos,
+                    "alumnos": alumnos,
+                    "total": len(alumnos)
+                })
 
-        alumnos = cursor.fetchall()
-        cursor.close()
-        conn.close()
-
+    except Exception as e:
+        print(f"[ERROR listar_alumnos]: {e}")
         return jsonify({
-            "ok": True,
-            "sede": sede,
-            "tabla": tabla,
-            "total": len(alumnos),
-            "datos": alumnos
-        })
-    except mysql.connector.Error as err:
-        return jsonify({"ok": False, "mensaje": f"Error MySQL: {err.msg}"}), 500
+            "ok": False,
+            "mensaje": f"Error al conectar con PostgreSQL: {str(e)}"
+        }), 500
+
 
 @app.route("/api/admin/alumnos", methods=["POST"])
-@admin_required
-def admin_crear_alumno():
-    tabla, _ = get_current_admin_table()
+@login_required
+def crear_alumno():
+    clave_sede = session["admin_sede"]
+    tabla = SEDES_CONFIG[clave_sede]["tabla"]
     data = request.get_json(silent=True) or {}
 
-    codigo_bio = str(data.get("CodigoBiometrico", "")).strip()
+    codigo = str(data.get("CodigoBiometrico", "")).strip()
     dni = str(data.get("DNI", "")).strip()
     nombres = str(data.get("ApellidosNombres", "")).strip().upper()
     salon = str(data.get("Salon", "")).strip().upper()
 
-    if not dni.isdigit() or len(dni) != 8:
-        return jsonify({"ok": False, "mensaje": "El DNI debe tener exactamente 8 dígitos numéricos."}), 400
-    if not nombres or not salon:
-        return jsonify({"ok": False, "mensaje": "Apellidos y Nombres, y Salón son obligatorios."}), 400
+    if not codigo or not dni or not nombres or not salon:
+        return jsonify({
+            "ok": False,
+            "mensaje": "Todos los campos (Código Biométrico, DNI, Apellidos y Nombres, Salón) son obligatorios."
+        }), 400
 
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        cursor.execute(f"SELECT 1 FROM {tabla} WHERE DNI = %s", (dni,))
-        if cursor.fetchone():
-            cursor.close()
-            conn.close()
-            return jsonify({"ok": False, "mensaje": f"Ya existe un alumno con DNI {dni} en esta sede."}), 409
-
-        sql = f"""
-            INSERT INTO {tabla} (CodigoBiometrico, DNI, ApellidosNombres, Salon)
-            VALUES (%s, %s, %s, %s)
-        """
-        cursor.execute(sql, (codigo_bio or None, dni, nombres, salon))
-        conn.commit()
-        cursor.close()
-        conn.close()
-
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                query = f"""
+                    INSERT INTO {tabla} (codigobiometrico, dni, apellidosnombres, salon)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id
+                """
+                cur.execute(query, (codigo, dni, nombres, salon))
+            conn.commit()
         return jsonify({"ok": True, "mensaje": "Alumno registrado correctamente."})
-    except mysql.connector.Error as err:
-        return jsonify({"ok": False, "mensaje": f"Error MySQL: {err.msg}"}), 500
 
-@app.route("/api/admin/alumnos/<dni_original>", methods=["PUT"])
-@admin_required
-def admin_actualizar_alumno(dni_original):
-    tabla, _ = get_current_admin_table()
+    except psycopg.errors.UniqueViolation:
+        return jsonify({
+            "ok": False,
+            "mensaje": "El DNI o el Código Biométrico ya se encuentra registrado en esta sede."
+        }), 409
+    except Exception as e:
+        print(f"[ERROR crear_alumno]: {e}")
+        return jsonify({"ok": False, "mensaje": f"Error al registrar: {str(e)}"}), 500
+
+
+@app.route("/api/admin/alumnos/<dni_actual>", methods=["PUT"])
+@login_required
+def actualizar_alumno(dni_actual):
+    clave_sede = session["admin_sede"]
+    tabla = SEDES_CONFIG[clave_sede]["tabla"]
     data = request.get_json(silent=True) or {}
 
-    codigo_bio = str(data.get("CodigoBiometrico", "")).strip()
-    dni_nuevo = str(data.get("DNI", "")).strip()
+    codigo = str(data.get("CodigoBiometrico", "")).strip()
+    nuevo_dni = str(data.get("DNI", "")).strip()
     nombres = str(data.get("ApellidosNombres", "")).strip().upper()
     salon = str(data.get("Salon", "")).strip().upper()
 
-    if not dni_nuevo.isdigit() or len(dni_nuevo) != 8:
-        return jsonify({"ok": False, "mensaje": "El DNI debe tener exactamente 8 dígitos numéricos."}), 400
-    if not nombres or not salon:
-        return jsonify({"ok": False, "mensaje": "Apellidos y Nombres, y Salón son obligatorios."}), 400
+    if not codigo or not nuevo_dni or not nombres or not salon:
+        return jsonify({
+            "ok": False,
+            "mensaje": "Todos los campos son obligatorios."
+        }), 400
 
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                query = f"""
+                    UPDATE {tabla}
+                    SET codigobiometrico = %s,
+                        dni = %s,
+                        apellidosnombres = %s,
+                        salon = %s
+                    WHERE dni = %s
+                """
+                cur.execute(query, (codigo, nuevo_dni, nombres, salon, dni_actual.strip()))
+                if cur.rowcount == 0:
+                    return jsonify({"ok": False, "mensaje": "Alumno no encontrado."}), 404
+            conn.commit()
+        return jsonify({"ok": True, "mensaje": "Datos actualizados correctamente."})
 
-        if dni_nuevo != dni_original:
-            cursor.execute(f"SELECT 1 FROM {tabla} WHERE DNI = %s", (dni_nuevo,))
-            if cursor.fetchone():
-                cursor.close()
-                conn.close()
-                return jsonify({"ok": False, "mensaje": f"El nuevo DNI {dni_nuevo} ya pertenece a otro alumno."}), 409
+    except psycopg.errors.UniqueViolation:
+        return jsonify({
+            "ok": False,
+            "mensaje": "El nuevo DNI o Código Biométrico ya pertenece a otro alumno en esta sede."
+        }), 409
+    except Exception as e:
+        print(f"[ERROR actualizar_alumno]: {e}")
+        return jsonify({"ok": False, "mensaje": f"Error al actualizar: {str(e)}"}), 500
 
-        sql = f"""
-            UPDATE {tabla}
-            SET CodigoBiometrico = %s, DNI = %s, ApellidosNombres = %s, Salon = %s
-            WHERE DNI = %s
-        """
-        cursor.execute(sql, (codigo_bio or None, dni_nuevo, nombres, salon, dni_original))
-        conn.commit()
-        afectados = cursor.rowcount
-        cursor.close()
-        conn.close()
-
-        if afectados == 0:
-            return jsonify({"ok": False, "mensaje": "No se encontró el alumno para actualizar."}), 404
-
-        return jsonify({"ok": True, "mensaje": "Datos del alumno actualizados."})
-    except mysql.connector.Error as err:
-        return jsonify({"ok": False, "mensaje": f"Error MySQL: {err.msg}"}), 500
 
 @app.route("/api/admin/alumnos/<dni>", methods=["DELETE"])
-@admin_required
-def admin_eliminar_alumno(dni):
-    tabla, _ = get_current_admin_table()
-    dni_clean = str(dni).strip()
+@login_required
+def eliminar_alumno(dni):
+    clave_sede = session["admin_sede"]
+    tabla = SEDES_CONFIG[clave_sede]["tabla"]
 
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute(f"DELETE FROM {tabla} WHERE DNI = %s", (dni_clean,))
-        conn.commit()
-        afectados = cursor.rowcount
-        cursor.close()
-        conn.close()
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"DELETE FROM {tabla} WHERE dni = %s", (dni.strip(),))
+                if cur.rowcount == 0:
+                    return jsonify({"ok": False, "mensaje": "Alumno no encontrado."}), 404
+            conn.commit()
+        return jsonify({"ok": True, "mensaje": "Alumno eliminado correctamente."})
 
-        if afectados == 0:
-            return jsonify({"ok": False, "mensaje": "No se encontró el alumno seleccionado."}), 404
+    except Exception as e:
+        print(f"[ERROR eliminar_alumno]: {e}")
+        return jsonify({"ok": False, "mensaje": f"Error al eliminar: {str(e)}"}), 500
 
-        return jsonify({"ok": True, "mensaje": f"Alumno con DNI {dni_clean} eliminado correctamente."})
-    except mysql.connector.Error as err:
-        return jsonify({"ok": False, "mensaje": f"Error MySQL: {err.msg}"}), 500
 
 @app.route("/api/admin/alumnos/eliminar-todos", methods=["DELETE"])
-@admin_required
-def admin_eliminar_todos():
-    tabla, sede = get_current_admin_table()
+@app.route("/api/admin/eliminar-todo", methods=["DELETE"])
+@login_required
+def eliminar_todos_alumnos():
+    clave_sede = session["admin_sede"]
+    tabla = SEDES_CONFIG[clave_sede]["tabla"]
 
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute(f"TRUNCATE TABLE {tabla}")
-        conn.commit()
-        cursor.close()
-        conn.close()
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"TRUNCATE TABLE {tabla} RESTART IDENTITY")
+            conn.commit()
+        return jsonify({
+            "ok": True,
+            "mensaje": f"Se eliminaron todos los registros de {SEDES_CONFIG[clave_sede]['nombre']}."
+        })
 
-        return jsonify({"ok": True, "mensaje": f"Todos los registros de {sede} ({tabla}) fueron eliminados."})
-    except mysql.connector.Error as err:
-        return jsonify({"ok": False, "mensaje": f"Error MySQL: {err.msg}"}), 500
+    except Exception as e:
+        print(f"[ERROR eliminar_todos_alumnos]: {e}")
+        return jsonify({"ok": False, "mensaje": f"Error al vaciar la tabla: {str(e)}"}), 500
 
+
+# ==============================================================================
+# 7. CARGA MASIVA Y PLANTILLA EXCEL (.xlsx)
+# ==============================================================================
 @app.route("/api/admin/plantilla-excel", methods=["GET"])
-@admin_required
-def admin_descargar_plantilla():
-    _, sede = get_current_admin_table()
+@login_required
+def descargar_plantilla_excel():
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Alumnos"
-
-    headers = ["CodigoBiometrico", "DNI", "ApellidosNombres", "Salon"]
-    ws.append(headers)
-    ws.append(["1045", "61144235", "QUISPE HUAMAN JUAN CARLOS", "A-101"])
-    ws.append(["1046", "72485910", "MENDOZA LOPEZ MARIA FERNANDA", "B-203"])
-
-    for col_letter, width in [("A", 20), ("B", 15), ("C", 38), ("D", 16)]:
-        ws.column_dimensions[col_letter].width = width
+    ws.append(["CodigoBiometrico", "DNI", "ApellidosNombres", "Salon"])
+    ws.append(["BIO-001", "71234567", "PEREZ GOMEZ JUAN CARLOS", "A-101"])
+    ws.append(["BIO-002", "72345678", "QUISPE HUAMAN MARIA ELENA", "B-202"])
 
     output = io.BytesIO()
     wb.save(output)
     output.seek(0)
 
-    nombre_archivo = f"Plantilla_{sede.replace(' ', '_')}.xlsx"
     return send_file(
         output,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         as_attachment=True,
-        download_name=nombre_archivo,
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        download_name="Plantilla_Alumnos_Alba.xlsx"
     )
 
+
 @app.route("/api/admin/subir-excel", methods=["POST"])
-@admin_required
-def admin_subir_excel():
-    tabla, sede = get_current_admin_table()
+@login_required
+def subir_excel():
+    clave_sede = session["admin_sede"]
+    tabla = SEDES_CONFIG[clave_sede]["tabla"]
 
     if "archivo" not in request.files:
-        return jsonify({"ok": False, "mensaje": "No se seleccionó ningún archivo Excel."}), 400
+        return jsonify({"ok": False, "mensaje": "No se seleccionó ningún archivo."}), 400
 
     archivo = request.files["archivo"]
     if not archivo.filename.lower().endswith(".xlsx"):
-        return jsonify({"ok": False, "mensaje": "El archivo debe tener extensión .xlsx"}), 400
+        return jsonify({"ok": False, "mensaje": "Formato inválido. Suba un archivo Excel (.xlsx)."}), 400
 
     try:
         wb = openpyxl.load_workbook(archivo, data_only=True)
         ws = wb.active
 
-        filas_excel = list(ws.iter_rows(values_only=True))
-        if len(filas_excel) < 2:
-            return jsonify({"ok": False, "mensaje": "El archivo Excel está vacío o solo tiene encabezados."}), 400
-
-        # Detectar columnas por encabezado (flexible con mayúsculas/espacios/tildes)
-        encabezados = [str(c).strip().lower() if c is not None else "" for c in filas_excel[0]]
-
-        def buscar_col(opciones, default_idx):
-            for idx, h in enumerate(encabezados):
-                h_norm = h.replace("ó", "o").replace("í", "i").replace("_", "").replace(" ", "")
-                if h_norm in opciones:
-                    return idx
-            return default_idx
-
-        idx_bio = buscar_col({"codigobiometrico", "biometrico", "codigo", "codbiometrico"}, 0)
-        idx_dni = buscar_col({"dni", "documento", "numdni"}, 1)
-        idx_nom = buscar_col({"apellidosnombres", "apellidosynombres", "nombres", "alumno", "estudiante"}, 2)
-        idx_sal = buscar_col({"salon", "aula"}, 3)
-
         registros_validos = []
-        errores = 0
+        filas_omitidas = 0
 
-        for row in filas_excel[1:]:
-            if not row or all(v is None or str(v).strip() == "" for v in row):
+        for idx, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
+            if not row or len(row) < 4:
+                filas_omitidas += 1
                 continue
 
-            raw_bio = row[idx_bio] if idx_bio < len(row) else ""
-            raw_dni = row[idx_dni] if idx_dni < len(row) else ""
-            raw_nom = row[idx_nom] if idx_nom < len(row) else ""
-            raw_sal = row[idx_sal] if idx_sal < len(row) else ""
+            codigo = str(row[0] or "").strip()
+            dni_raw = str(row[1] or "").strip()
+            if dni_raw.endswith(".0"):
+                dni_raw = dni_raw[:-2]
+            nombres = str(row[2] or "").strip().upper()
+            salon = str(row[3] or "").strip().upper()
 
-            # Limpiar DNI (por si Excel lo leyó como float ej. 61144235.0 o perdió cero inicial)
-            dni_str = str(raw_dni).strip()
-            if dni_str.endswith(".0"):
-                dni_str = dni_str[:-2]
-            dni_digits = "".join(ch for ch in dni_str if ch.isdigit())
-            if len(dni_digits) == 7:
-                dni_digits = "0" + dni_digits
-
-            bio_str = str(raw_bio).strip() if raw_bio is not None else ""
-            if bio_str.endswith(".0"):
-                bio_str = bio_str[:-2]
-
-            nom_str = str(raw_nom).strip().upper() if raw_nom is not None else ""
-            sal_str = str(raw_sal).strip().upper() if raw_sal is not None else ""
-
-            if len(dni_digits) != 8 or not nom_str or not sal_str:
-                errores += 1
+            if not codigo or not dni_raw or not nombres or not salon:
+                filas_omitidas += 1
                 continue
 
-            registros_validos.append((bio_str or None, dni_digits, nom_str, sal_str))
+            registros_validos.append((codigo, dni_raw, nombres, salon))
 
         if not registros_validos:
             return jsonify({
                 "ok": False,
-                "mensaje": "No se encontraron filas válidas. Verifique las columnas: CodigoBiometrico, DNI, ApellidosNombres, Salon."
+                "mensaje": "El archivo no contiene registros válidos (verifique que las 4 columnas estén llenas)."
             }), 400
 
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        # Inserta nuevos alumnos y actualiza si el DNI ya existe en esa sede
-        sql = f"""
-            INSERT INTO {tabla} (CodigoBiometrico, DNI, ApellidosNombres, Salon)
+        upsert_sql = f"""
+            INSERT INTO {tabla} (codigobiometrico, dni, apellidosnombres, salon)
             VALUES (%s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                CodigoBiometrico = VALUES(CodigoBiometrico),
-                ApellidosNombres = VALUES(ApellidosNombres),
-                Salon = VALUES(Salon)
+            ON CONFLICT (dni) DO UPDATE SET
+                codigobiometrico = EXCLUDED.codigobiometrico,
+                apellidosnombres = EXCLUDED.apellidosnombres,
+                salon = EXCLUDED.salon
         """
-        cursor.executemany(sql, registros_validos)
-        conn.commit()
-        cursor.close()
-        conn.close()
 
-        msg_extra = f" ({errores} fila(s) omitidas por datos incompletos)." if errores > 0 else "."
+        procesados = 0
+        errores_duplicado_bio = 0
+
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                for reg in registros_validos:
+                    try:
+                        cur.execute("SAVEPOINT sp_fila")
+                        cur.execute(upsert_sql, reg)
+                        cur.execute("RELEASE SAVEPOINT sp_fila")
+                        procesados += 1
+                    except psycopg.errors.UniqueViolation:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_fila")
+                        errores_duplicado_bio += 1
+            conn.commit()
+
+        mensaje = f"Se cargaron/actualizaron {procesados} alumnos en {SEDES_CONFIG[clave_sede]['nombre']}."
+        if filas_omitidas > 0:
+            mensaje += f" ({filas_omitidas} filas vacías o incompletas omitidas)."
+        if errores_duplicado_bio > 0:
+            mensaje += f" ({errores_duplicado_bio} filas omitidas por Código Biométrico duplicado)."
+
         return jsonify({
             "ok": True,
-            "mensaje": f"Se procesaron {len(registros_validos)} alumno(s) en {sede}{msg_extra}"
+            "mensaje": mensaje,
+            "procesados": procesados,
+            "omitidas": filas_omitidas + errores_duplicado_bio
         })
 
-    except mysql.connector.Error as err:
-        return jsonify({"ok": False, "mensaje": f"Error MySQL al importar: {err.msg}"}), 500
     except Exception as e:
-        return jsonify({"ok": False, "mensaje": f"Error al leer el archivo Excel: {str(e)}"}), 500
+        print(f"[ERROR subir_excel]: {e}")
+        return jsonify({
+            "ok": False,
+            "mensaje": f"Error al procesar el archivo Excel: {str(e)}"
+        }), 500
 
+
+# ==============================================================================
+# 8. PUNTO DE ENTRADA
+# ==============================================================================
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    puerto = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=puerto, debug=True)
