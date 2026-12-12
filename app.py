@@ -4,7 +4,7 @@ from flask import Flask, jsonify, render_template, request
 
 app = Flask(__name__)
 
-# Configuración de conexión a MySQL (ajusta password si tu usuario root tiene clave)
+# Configuración de conexión a MySQL
 DB_CONFIG = {
     "host": os.environ.get("MYSQL_HOST", "localhost"),
     "port": int(os.environ.get("MYSQL_PORT", 3306)),
@@ -43,22 +43,22 @@ def buscar():
         conn = get_db_connection()
         cursor = conn.cursor(dictionary=True)
 
-        # Búsqueda exacta únicamente por DNI en las 3 sedes
+        # Búsqueda exacta únicamente por DNI en las 3 sedes (tablas en minúsculas para Linux/Aiven)
         sql = """
             SELECT DNI, ApellidosNombres, Salon, 'Norte' AS Sede
-            FROM AlumnosSedeNorte
+            FROM alumnossedenorte
             WHERE DNI = %s
 
             UNION ALL
 
             SELECT DNI, ApellidosNombres, Salon, 'San Juan' AS Sede
-            FROM AlumnosSedeSanJuan
+            FROM alumnossedesanjuan
             WHERE DNI = %s
 
             UNION ALL
 
             SELECT DNI, ApellidosNombres, Salon, 'Santa Elena' AS Sede
-            FROM AlumnosSedeSantaElena
+            FROM alumnossedesantaelena
             WHERE DNI = %s
         """
         params = (q, q, q)
@@ -96,4 +96,5 @@ def buscar():
         }), 500
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
