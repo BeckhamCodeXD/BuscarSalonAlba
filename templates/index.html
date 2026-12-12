@@ -11,10 +11,18 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
 </head>
 <body>
-    <main class="app-wrapper">
-        <section class="main-card">
-            <!-- Cabecera Institucional con Logotipo Oficial -->
+    <main class="app-wrapper" id="appWrapper">
+        <!-- VISTA PÚBLICA: BUSCADOR DE ALUMNOS -->
+        <section class="main-card" id="vistaPublica">
             <header class="brand-header">
+                <button type="button" id="btnAbrirAdmin" class="btn-admin-trigger" title="Acceso Administrativo">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                    </svg>
+                    <span>Modo Admin</span>
+                </button>
+
                 <div class="logo-badge-container">
                     <img src="{{ url_for('static', filename='img/logo_alba_badge.png') }}" alt="Logo Academia ALBA Perú">
                 </div>
@@ -27,7 +35,6 @@
 
             <div class="header-accent-bar"></div>
 
-            <!-- Buscador y Resultados -->
             <div class="card-body">
                 <label for="inputQuery" class="search-label">
                     <span>Buscar Estudiante</span>
@@ -66,7 +73,6 @@
                 <div id="resultados" class="results-container hidden" aria-live="polite"></div>
             </div>
 
-            <!-- Pie institucional -->
             <footer class="card-footer">
                 <span>&copy; Academia Preuniversitaria ALBA Perú</span>
                 <div class="sedes-list-footer">
@@ -76,7 +82,173 @@
                 </div>
             </footer>
         </section>
+
+        <!-- VISTA ADMINISTRADOR: PANEL CRUD POR SEDE -->
+        <section class="main-card admin-card hidden" id="vistaAdmin">
+            <header class="brand-header admin-header">
+                <div class="admin-top-bar">
+                    <div class="admin-badge-info">
+                        <span class="admin-role-pill" id="adminSedeBadge">Sede</span>
+                        <span class="admin-user-label" id="adminUserLabel">Usuario</span>
+                    </div>
+                    <div class="admin-nav-actions">
+                        <button type="button" id="btnVolverBuscador" class="btn-header-ghost">Ir al Buscador</button>
+                        <button type="button" id="btnCerrarSesion" class="btn-header-danger">Cerrar Sesión</button>
+                    </div>
+                </div>
+                <h2 class="admin-title">Gestión de Alumnos y Aulas</h2>
+                <p class="brand-subtitle" id="adminTableSubtitle">Tabla asignada: -</p>
+            </header>
+
+            <div class="header-accent-bar"></div>
+
+            <div class="card-body">
+                <!-- Alerta de feedback admin -->
+                <div id="adminAlert" class="alert-box hidden" style="margin-bottom: 1rem;"></div>
+
+                <!-- Barra de herramientas principales: Agregar, Subir Excel, Plantilla, Eliminar Seleccionado, Eliminar Todos -->
+                <div class="admin-toolbar">
+                    <div class="toolbar-group">
+                        <button type="button" id="btnNuevoAlumno" class="btn-tool btn-tool-primary">
+                            + Nuevo Alumno
+                        </button>
+                        <button type="button" id="btnAbrirExcel" class="btn-tool btn-tool-success">
+                            Subir Excel (.xlsx)
+                        </button>
+                        <a href="/api/admin/plantilla-excel" class="btn-tool btn-tool-outline">
+                            Descargar Plantilla
+                        </a>
+                    </div>
+
+                    <div class="toolbar-group">
+                        <button type="button" id="btnEliminarSeleccionado" class="btn-tool btn-tool-warning" disabled>
+                            Eliminar Seleccionado
+                        </button>
+                        <button type="button" id="btnEliminarTodos" class="btn-tool btn-tool-danger">
+                            Eliminación Total
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Caja desplegable para importar Excel -->
+                <div id="boxSubirExcel" class="excel-upload-box hidden">
+                    <div class="excel-box-header">
+                        <strong>Importar Alumnos desde Excel (.xlsx)</strong>
+                        <button type="button" id="btnCerrarExcel" class="btn-close-mini">&times;</button>
+                    </div>
+                    <p class="excel-help">
+                        El archivo debe contener las columnas: <code>CodigoBiometrico</code>, <code>DNI</code>, <code>ApellidosNombres</code> y <code>Salon</code>. Si un DNI ya existe en esta sede, se actualizarán sus datos; si es nuevo, se añadirá.
+                    </p>
+                    <form id="formSubirExcel" class="excel-form">
+                        <input type="file" id="inputArchivoExcel" accept=".xlsx" required class="file-input">
+                        <button type="submit" id="btnProcesarExcel" class="btn-tool btn-tool-success">
+                            Cargar y Guardar Alumnos
+                        </button>
+                    </form>
+                </div>
+
+                <!-- Filtro rápido dentro de la tabla -->
+                <div class="admin-filter-row">
+                    <input
+                        type="text"
+                        id="adminFiltroInput"
+                        class="search-input admin-search-input"
+                        placeholder="Filtrar por DNI, Código Biométrico, Apellidos o Salón..."
+                    >
+                    <span class="admin-count-badge" id="adminTotalRegistros">0 alumnos</span>
+                </div>
+
+                <!-- Tabla CRUD -->
+                <div class="table-responsive">
+                    <table class="admin-table">
+                        <thead>
+                            <tr>
+                                <th style="width: 42px; text-align: center;">Sel.</th>
+                                <th>Cód. Biométrico</th>
+                                <th>DNI</th>
+                                <th>Apellidos y Nombres</th>
+                                <th>Salón</th>
+                                <th style="text-align: right;">Acciones</th>
+                            </tr>
+                        </thead>
+                        <tbody id="adminTablaBody">
+                            <tr>
+                                <td colspan="6" class="empty-cell">Cargando registros...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
     </main>
+
+    <!-- MODAL DE LOGIN ADMINISTRADOR -->
+    <div id="modalLogin" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3>Acceso Modo Administrador</h3>
+                <button type="button" id="btnCerrarModalLogin" class="btn-close-mini">&times;</button>
+            </div>
+            <form id="formAdminLogin" class="modal-body" autocomplete="off">
+                <p class="modal-desc">Ingresa con tu cuenta asignada de sede para gestionar los alumnos.</p>
+                <div id="loginErrorMsg" class="alert-box alert-error hidden" style="margin-bottom: 0.85rem;"></div>
+
+                <div class="form-group">
+                    <label for="loginUsuario">Usuario Administrador</label>
+                    <input type="text" id="loginUsuario" class="modal-input" placeholder="Ej. AdminNorte" required>
+                </div>
+
+                <div class="form-group">
+                    <label for="loginClave">Contraseña</label>
+                    <input type="password" id="loginClave" class="modal-input" placeholder="••••••••••••" required>
+                </div>
+
+                <div class="modal-actions">
+                    <button type="button" id="btnCancelarLogin" class="btn-tool btn-tool-outline">Cancelar</button>
+                    <button type="submit" id="btnSubmitLogin" class="btn-tool btn-tool-primary">Ingresar</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- MODAL CREAR / EDITAR ALUMNO -->
+    <div id="modalAlumno" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3 id="modalAlumnoTitulo">Nuevo Alumno</h3>
+                <button type="button" id="btnCerrarModalAlumno" class="btn-close-mini">&times;</button>
+            </div>
+            <form id="formAlumnoCRUD" class="modal-body" autocomplete="off">
+                <input type="hidden" id="alumnoDniOriginal">
+
+                <div class="form-row-2">
+                    <div class="form-group">
+                        <label for="alumnoCodigoBio">Código Biométrico</label>
+                        <input type="text" id="alumnoCodigoBio" class="modal-input" placeholder="Ej. 1045">
+                    </div>
+                    <div class="form-group">
+                        <label for="alumnoDni">DNI (8 dígitos) *</label>
+                        <input type="text" id="alumnoDni" class="modal-input" maxlength="8" inputmode="numeric" placeholder="Ej. 61144235" required>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="alumnoNombres">Apellidos y Nombres *</label>
+                    <input type="text" id="alumnoNombres" class="modal-input" placeholder="APELLIDOS Y NOMBRES" required>
+                </div>
+
+                <div class="form-group">
+                    <label for="alumnoSalon">Salón Asignado *</label>
+                    <input type="text" id="alumnoSalon" class="modal-input" placeholder="Ej. A-101" required>
+                </div>
+
+                <div class="modal-actions">
+                    <button type="button" id="btnCancelarAlumno" class="btn-tool btn-tool-outline">Cancelar</button>
+                    <button type="submit" id="btnGuardarAlumno" class="btn-tool btn-tool-primary">Guardar Cambios</button>
+                </div>
+            </form>
+        </div>
+    </div>
 
     <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>
